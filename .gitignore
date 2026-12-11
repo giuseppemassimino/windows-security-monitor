@@ -1,0 +1,11 @@
+config.json
+__pycache__/
+*.pyc
+*.jpg
+*.png
+*.wav
+*.mp4
+*.yml
+.last_*
+last_session.txt
+Inbox/

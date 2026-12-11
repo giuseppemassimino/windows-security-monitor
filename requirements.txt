@@ -1,0 +1,7 @@
+psutil
+requests
+opencv-contrib-python
+numpy
+pillow
+sounddevice
+scipy
