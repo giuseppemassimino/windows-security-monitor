@@ -4,6 +4,12 @@ $PyW = (Get-Command pythonw -ErrorAction SilentlyContinue).Source
 if (-not $PyW) {
     $PyW = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Filter "pythonw.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
 }
+if (-not $PyW) {
+    Write-Error "Impossibile trovare pythonw.exe. Verifica che Python sia installato."
+    exit 1
+}
+
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # Abilita auditing Windows tramite GUID universali (indipendenti dalla lingua del sistema)
 auditpol /set /subcategory:"{0CCE9215-69AE-11D9-BED3-505054503030}" /failure:enable | Out-Null
@@ -15,7 +21,7 @@ schtasks /Create /TN "HostSOC_Control" /TR "`"$PyW`" `"$BaseDir\control.py`"" /S
 
 # Task 2: Allerta tentativi di accesso falliti (EventID 4625 locale)
 $IntXml = @"
-<?xml version="1.0" encoding="UTF-16"?>
+<?xml version="1.0"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <EventTrigger>
@@ -28,13 +34,13 @@ $IntXml = @"
   <Actions Context="Author"><Exec><Command>$PyW</Command><Arguments>"$BaseDir\monitor.py" intrusion</Arguments></Exec></Actions>
 </Task>
 "@
-[IO.File]::WriteAllText("$BaseDir\tmp_int.xml", $IntXml, [Text.UnicodeEncoding]::new($true, $true))
+[IO.File]::WriteAllText("$BaseDir\tmp_int.xml", $IntXml, $Utf8NoBom)
 schtasks /Create /TN "HostSOC_Intrusion" /XML "$BaseDir\tmp_int.xml" /F | Out-Null
 Remove-Item "$BaseDir\tmp_int.xml" -Force
 
 # Task 3 & 4: Sblocco e Blocco sessione
 $UnlockXml = @"
-<?xml version="1.0" encoding="UTF-16"?>
+<?xml version="1.0"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange></SessionStateChangeTrigger>
@@ -44,12 +50,12 @@ $UnlockXml = @"
   <Actions Context="Author"><Exec><Command>$PyW</Command><Arguments>"$BaseDir\monitor.py" login</Arguments></Exec></Actions>
 </Task>
 "@
-[IO.File]::WriteAllText("$BaseDir\tmp_unlock.xml", $UnlockXml, [Text.UnicodeEncoding]::new($true, $true))
+[IO.File]::WriteAllText("$BaseDir\tmp_unlock.xml", $UnlockXml, $Utf8NoBom)
 schtasks /Create /TN "HostSOC_Unlock" /XML "$BaseDir\tmp_unlock.xml" /F | Out-Null
 Remove-Item "$BaseDir\tmp_unlock.xml" -Force
 
 $LockXml = $UnlockXml -replace "SessionUnlock", "SessionLock" -replace '" login', '" lock'
-[IO.File]::WriteAllText("$BaseDir\tmp_lock.xml", $LockXml, [Text.UnicodeEncoding]::new($true, $true))
+[IO.File]::WriteAllText("$BaseDir\tmp_lock.xml", $LockXml, $Utf8NoBom)
 schtasks /Create /TN "HostSOC_Lock" /XML "$BaseDir\tmp_lock.xml" /F | Out-Null
 Remove-Item "$BaseDir\tmp_lock.xml" -Force
 

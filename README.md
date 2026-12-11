@@ -47,6 +47,8 @@ pip install -r requirements.txt
 
 3. Avvia `setup_tasks.ps1` da PowerShell come Amministratore per abilitare i criteri di audit necessari e registrare le attività pianificate.
 
+4. Apri la chat del tuo bot Telegram appena creato e premi `/start` per abilitare l'invio delle notifiche.
+
 ## Disclaimer
 
 Questo software è stato realizzato esclusivamente a scopo didattico e per il monitoraggio difensivo della propria workstation personale.
