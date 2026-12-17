@@ -216,14 +216,14 @@ def flush_outbox(token, chat_id, work_dir, max_age_days=3, max_attempts=6):
     return sent
 
 
-def send_text(token, chat_id, work_dir, text, spool_on_fail=True):
+def send_text(token, chat_id, work_dir, text, spool_on_fail=True, timeout=8, retries=3):
     """Invia un messaggio (spezzato a 4000 caratteri) con retry; se fallisce lo mette in coda."""
     if not token or not chat_id:
         return False
     chunks = [text[i:i + MAX_TEXT] for i in range(0, len(text), MAX_TEXT)] or [""]
     all_ok = True
     for chunk in chunks:
-        resp = tg_post(token, "sendMessage", data={"chat_id": chat_id, "text": chunk}, timeout=8, retries=3)
+        resp = tg_post(token, "sendMessage", data={"chat_id": chat_id, "text": chunk}, timeout=timeout, retries=retries)
         if not response_ok(resp):
             all_ok = False
             if spool_on_fail:

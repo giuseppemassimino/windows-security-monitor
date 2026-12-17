@@ -59,15 +59,36 @@ Lo script verifica il token con `getMe`, rileva il `chat_id` dopo `/start` al bo
 
 3. Avvia `setup_tasks.ps1` da PowerShell come Amministratore per abilitare i criteri di audit necessari, il log USB operativo e registrare le 7 attività pianificate:
 
+```
+.\setup_tasks.ps1
+```
+
 | Attività | Trigger | Azione |
 |---|---|---|
-| `HostSOC_Control` | Accesso utente (ritardo 10s) | `control.py` |
+| `HostSOC_Control` | Accesso utente (ritardo 3s) | `control.py` |
 | `HostSOC_Intrusion` | Security, EventID 4625 (LogonType 2/7) | `monitor.py intrusion` |
 | `HostSOC_Unlock` | Sblocco sessione | `monitor.py login` |
 | `HostSOC_Lock` | Blocco sessione | `monitor.py lock` |
-| `HostSOC_Boot` | Accesso utente (ritardo 20s) + Kernel-Power 107 (risveglio) | `monitor.py boot` |
+| `HostSOC_Boot` | Accesso utente (ritardo 8s) + Kernel-Power 107 (risveglio) | `monitor.py boot` |
 | `HostSOC_Power` | Kernel-Power 105 (variazione alimentazione) | `monitor.py power` |
 | `HostSOC_USB` | DriverFrameworks-UserMode/Operational, EventID 2003 (USB collegato) | `monitor.py usb` |
+
+### Modalità prova (temporanea) e rimozione
+
+Per provare il progetto per un periodo limitato, senza lasciare modifiche permanenti al sistema:
+
+```
+.\setup_tasks.ps1 -TrialDays 7
+```
+
+- Registra le stesse attività della modalità permanente più `HostSOC_TrialExpiry`, un'attività con trigger a data/ora che allo scadere esegue automaticamente `setup_tasks.ps1 -Uninstall`.
+- `TrialDays` accetta da 1 a 3650 giorni (`0` = installazione permanente).
+- Alla scadenza vengono fermati agente e processi del progetto, rimossi tutti i task `HostSOC_*`, rimosse le regole firewall `HostSOC_DNS`/`HostSOC_TG` (ripristinando l'outbound `Allow` se necessario), disattivati i criteri di audit usati e il log USB operativo.
+- I dati in `base_dir` (`C:\HostSOC`) e `config.json` **non** vengono eliminati.
+- Se il PC è spento al momento della scadenza, la pulizia parte al primo avvio successivo.
+- Per convertire una prova in installazione permanente basta rilanciare `.\setup_tasks.ps1` senza `-TrialDays`: la vecchia scadenza viene rimossa.
+- Per rimuovere subito tutto: `.\setup_tasks.ps1 -Uninstall`.
+- Le operazioni di setup, prova e rimozione vengono registrate in `%ProgramData%\HostSOC\setup_tasks.log`.
 
 4. Verifica l'installazione:
 
@@ -99,8 +120,10 @@ Note sui comandi:
 
 - **Il bot non risponde:** controlla `doctor.py`, `control.log` in `base_dir` e verifica che `config.json` esista nella cartella del progetto. Se hai due PC con lo stesso bot, solo uno può fare polling `getUpdates`: usa un bot dedicato per ogni macchina (le notifiche di `monitor.py` possono usare lo stesso bot).
 - **`setup_tasks.ps1` non parte:** serve PowerShell come Amministratore; lo script verifica anche che l'interprete Python selezionato abbia tutte le dipendenze.
+- **Scadenza prova non rispettata a PC spento:** è normale, l'attività `HostSOC_TrialExpiry` parte al primo avvio successivo (con `StartWhenAvailable`). Per controllare lo stato: `Get-ScheduledTask -TaskName "HostSOC_*"`. Per rimuovere a mano: `.\setup_tasks.ps1 -Uninstall`.
 - **Webcam non rilevata:** `monitor.py` prova gli indici 0 e 1 con backend DirectShow e poi default.
-- **Riconoscimento volto:** LBPH con Haar cascade è locale e leggero ma non include liveness anti-spoofing (una foto del proprietario può ingannarlo). Allo sblocco Windows richiede comunque PIN/biometria; la verifica facciale è un livello aggiuntivo. Per una sicurezza più forte usare Windows Hello o aggiungere una challenge di liveness.
+- **Riconoscimento volto:** LBPH con Haar cascade è locale e leggero ma non include liveness anti-spoofing (una foto del proprietario può ingannarlo). Allo sblocco Windows richiede comunque PIN/biometria; la verifica facciale è un livello aggiuntivo. Per una sicurezza più forte usare Windows Hello o aggiungere una challenge di liveness. `/volto` raccoglie più campioni (scartando i primi frame della webcam), verifica e salva il modello in modo atomico; allo sblocco vengono analizzati più frame per evitare falsi allarmi dovuti alla camera ancora fredda. Esito e motivazione di ogni tentativo sono in `monitor.log`.
+- **`/spegni`:** il riepilogo viene inviato con un timeout breve e lo spegnimento parte dopo circa 3 secondi; se la rete non risponde il riepilogo resta in `outbox/` e viene recapitato al successivo avvio.
 
 ## Disclaimer
 

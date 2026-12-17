@@ -34,6 +34,7 @@ TMP_VIDEO = os.path.join(WORK_DIR, f"cmd_vid_{PID}.mp4")
 TMP_SCREEN = os.path.join(WORK_DIR, f"cmd_scr_{PID}.png")
 TMP_AUDIO = os.path.join(WORK_DIR, f"cmd_mic_{PID}.wav")
 NO_WINDOW = 0x08000000
+FACE_THRESHOLD = 82.0
 
 LAST_SEARCH = []
 LAST_SEARCH_LOCK = threading.Lock()
@@ -154,35 +155,69 @@ def sanitize_filename(name, fallback):
 # ----------------------------- comandi -----------------------------
 
 def handle_volto():
-    send_msg("Calibrazione volto in corso (guarda la webcam per 3 secondi)...")
+    send_msg("Calibrazione volto in corso (guarda la webcam per qualche secondo)...")
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-    if not cap.isOpened():
+    cap = None
+    for idx in (0, 1):
+        for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
+            c = cv2.VideoCapture(idx, backend)
+            if c.isOpened():
+                cap = c
+                break
+            c.release()
+        if cap is not None:
+            break
+    if cap is None:
+        log(WORK_DIR, "control", "volto: webcam non disponibile")
         send_msg("Webcam non disponibile.")
         return
     samples = []
+    read = 0
+    deadline = time.time() + 12
     try:
-        for _ in range(6):
-            cap.read()
-        t0 = time.time()
-        while len(samples) < 25 and time.time() - t0 < 8:
+        while len(samples) < 30 and time.time() < deadline:
             ret, frame = cap.read()
+            read += 1
             if not ret or frame is None:
+                time.sleep(0.05)
+                continue
+            if read <= 8:
+                # scarta i primi frame (spesso bui mentre la camera si assesta)
+                time.sleep(0.03)
                 continue
             gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-            faces = cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(70, 70))
-            for (x, y, w, h) in faces:
-                samples.append(cv2.resize(gray[y:y + h, x:x + w], (200, 200)))
+            faces = cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=3, minSize=(60, 60))
+            if len(faces) == 0:
+                time.sleep(0.06)
+                continue
+            # un solo volto per frame: il più grande (evita di mescolare altre persone)
+            x, y, w, h = max(faces, key=lambda r: r[2] * r[3])
+            samples.append(cv2.resize(gray[y:y + h, x:x + w], (200, 200)))
             time.sleep(0.08)
     finally:
         cap.release()
-    if len(samples) < 6:
-        send_msg("Volto non rilevato chiaramente. Riprova /volto in condizioni di luce migliori.")
+    if len(samples) < 8:
+        log(WORK_DIR, "control", f"volto: calibrazione fallita (campioni={len(samples)}, frame letti={read})")
+        send_msg("Volto non rilevato chiaramente. Avvicinati alla webcam, migliora la luce e riprova /volto.")
         return
-    rec = cv2.face.LBPHFaceRecognizer_create()
-    rec.train(samples, np.ones(len(samples), dtype=np.int32))
-    rec.save(MODEL_PATH)
-    send_msg(f"Profilo facciale salvato ({len(samples)} campioni).")
+    tmp = MODEL_PATH + ".new.yml"
+    try:
+        rec = cv2.face.LBPHFaceRecognizer_create()
+        rec.train(samples, np.ones(len(samples), dtype=np.int32))
+        rec.save(tmp)
+        # verifica il modello appena salvato prima di sostituire quello attivo
+        check = cv2.face.LBPHFaceRecognizer_create()
+        check.read(tmp)
+        label, conf = check.predict(samples[0])
+        if label != 1 or conf >= FACE_THRESHOLD:
+            raise RuntimeError(f"modello non valido (label={label}, conf={round(float(conf), 1)})")
+        os.replace(tmp, MODEL_PATH)
+        log(WORK_DIR, "control", f"volto: profilo salvato ({len(samples)} campioni, verifica conf {round(float(conf), 1)}) in {MODEL_PATH}")
+        send_msg(f"Profilo facciale salvato ({len(samples)} campioni).")
+    except Exception:
+        cleanup(tmp)
+        log_exc(WORK_DIR, "control", "volto: salvataggio modello")
+        send_msg("Salvataggio profilo facciale non riuscito. Dettagli in control.log.")
 
 
 def handle_appaperte():
@@ -548,10 +583,12 @@ def handle_spegni():
     send_msg("Salvataggio riepilogo sessione e spegnimento...")
     try:
         subprocess.run([sys.executable, os.path.join(BASE_DIR, "monitor.py"), "shutdown"],
-                       timeout=25, creationflags=NO_WINDOW)
+                       timeout=10, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        log(WORK_DIR, "control", "spegnimento: riepilogo oltre 10s, proseguo con lo spegnimento")
     except Exception:
         log_exc(WORK_DIR, "control", "spegnimento: riepilogo")
-    subprocess.Popen(["shutdown", "/s", "/t", "5"], creationflags=NO_WINDOW)
+    subprocess.Popen(["shutdown", "/s", "/t", "3"], creationflags=NO_WINDOW)
 
 
 def handle_pulisci(last_id):
