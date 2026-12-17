@@ -1,59 +1,54 @@
-import os
-import sys
-import time
-import json
-import socket
 import ctypes
-import urllib.parse
 import datetime
-import threading
+import json
+import os
+import re
 import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
 import cv2
 import numpy as np
 import psutil
-import requests
 import sounddevice as sd
-from scipy.io.wavfile import write as wav_write
 from PIL import ImageGrab
+from scipy.io.wavfile import write as wav_write
 
-_LOCK_SOCK = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    _LOCK_SOCK.bind(("127.0.0.1", 47291))
-except OSError:
-    sys.exit(0)
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-
-def load_config():
-    cfg = {}
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        except Exception:
-            pass
-    token = os.environ.get("TG_BOT_TOKEN") or cfg.get("bot_token", "")
-    chat_id = str(os.environ.get("TG_CHAT_ID") or cfg.get("chat_id", ""))
-    work_dir = cfg.get("base_dir") or BASE_DIR
-    return token, chat_id, work_dir
+from soc_common import (BASE_DIR, SESSION, api_url, ensure_dir, flush_outbox,
+                        load_config, log, log_exc, outbox_pending, response_json,
+                        response_ok, send_file, spool_message, tg_get, tg_post)
 
 TOKEN, CHAT_ID, WORK_DIR = load_config()
-API = f"https://api.telegram.org/bot{TOKEN}"
-USER_HOME = os.path.expanduser("~")
+ensure_dir(WORK_DIR)
 INBOX_DIR = os.path.join(WORK_DIR, "Inbox")
-os.makedirs(INBOX_DIR, exist_ok=True)
+ensure_dir(INBOX_DIR)
 
+USER_HOME = os.path.expanduser("~")
 MODEL_PATH = os.path.join(WORK_DIR, "owner_face.yml")
 LAST_SESS = os.path.join(WORK_DIR, "last_session.txt")
-TMP_PHOTO = os.path.join(WORK_DIR, "cmd_cam.jpg")
-TMP_VIDEO = os.path.join(WORK_DIR, "cmd_vid.mp4")
-TMP_SCREEN = os.path.join(WORK_DIR, "cmd_scr.png")
-TMP_AUDIO = os.path.join(WORK_DIR, "cmd_mic.wav")
-PYW_EXE = sys.executable
+PID = os.getpid()
+TMP_PHOTO = os.path.join(WORK_DIR, f"cmd_cam_{PID}.jpg")
+TMP_VIDEO = os.path.join(WORK_DIR, f"cmd_vid_{PID}.mp4")
+TMP_SCREEN = os.path.join(WORK_DIR, f"cmd_scr_{PID}.png")
+TMP_AUDIO = os.path.join(WORK_DIR, f"cmd_mic_{PID}.wav")
 NO_WINDOW = 0x08000000
+
 LAST_SEARCH = []
-SESSION = requests.Session()
+LAST_SEARCH_LOCK = threading.Lock()
+_MUTEX_HANDLE = None
+
+PROTECTED_PROCESSES = {
+    "system", "idle", "registry", "memory compression", "smss", "csrss", "wininit",
+    "winlogon", "services", "lsass", "lsaiso", "lsm", "svchost", "dwm", "fontdrvhost",
+    "msmpeng", "nissrv", "securityhealthservice", "securityhealthsystray", "wudfhost",
+    "python", "pythonw", "conhost", "sihost",
+}
+WINDOWS_RESERVED = {
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+}
 
 HELP_TEXT = (
     "HOST SECURITY MONITOR — PANNELLO COMANDI\n\n"
@@ -67,7 +62,7 @@ HELP_TEXT = (
     "/blocca - Blocca subito la sessione Windows\n\n"
     "FINESTRE & BROWSER:\n"
     "/appaperte - Elenco finestre attive\n"
-    "/chiudi <nome> - Termina applicazione\n"
+    "/chiudi <nome> - Termina applicazione (nome esatto, processi critici protetti)\n"
     "/cercaweb <query o url> - Apre browser con ricerca o link\n\n"
     "SISTEMA, FILE & RETE:\n"
     "/stato - CPU, RAM, rete e stato sistema\n"
@@ -76,34 +71,87 @@ HELP_TEXT = (
     "/ultima_sessione - Mostra ultimo riepilogo sessione\n"
     "/ping - Latenza Internet in ms\n"
     "/dispositivi - Host rilevati nella tabella ARP locale\n"
-    "/isola | /ripristina - Quarantena rete via Windows Firewall\n"
+    "/isola | /ripristina - Quarantena rete via Windows Firewall (richiede admin)\n"
     "/spegni - Salva riepilogo e spegne la macchina\n"
     "/pulisci - Rimuove messaggi recenti in chat"
 )
 
-def send_msg(text, reply_markup=None):
+
+def is_admin():
     try:
-        chunks = [text[i:i+4000] for i in range(0, len(text), 4000)] or [""]
-        for idx, chunk in enumerate(chunks):
-            data = {"chat_id": CHAT_ID, "text": chunk}
-            if reply_markup and idx == len(chunks) - 1:
-                data["reply_markup"] = json.dumps(reply_markup)
-            SESSION.post(f"{API}/sendMessage", data=data, timeout=5)
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
-        pass
+        return False
+
+
+def cleanup(path):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def send_msg(text, reply_markup=None):
+    """Invia un messaggio Telegram; se non riesce lo mette nella coda offline."""
+    if not TOKEN or not CHAT_ID:
+        return
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
+    for idx, chunk in enumerate(chunks):
+        data = {"chat_id": CHAT_ID, "text": chunk}
+        markup = reply_markup if idx == len(chunks) - 1 else None
+        if markup:
+            data["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+        resp = tg_post(TOKEN, "sendMessage", data=data, timeout=8, retries=3)
+        if not response_ok(resp):
+            spool_message(WORK_DIR, chunk, markup)
+
 
 def send_photo(path, caption):
     try:
-        with open(path, "rb") as f:
-            SESSION.post(f"{API}/sendPhoto", data={"chat_id": CHAT_ID, "caption": caption}, files={"photo": f}, timeout=15)
-    except Exception as e:
-        send_msg(f"Errore invio foto: {e}")
+        resp = send_file(TOKEN, CHAT_ID, "sendPhoto", "photo", path,
+                         data={"caption": caption}, timeout=25, retries=3)
+        if not response_ok(resp):
+            desc = response_json(resp).get("description") or "rete non disponibile"
+            send_msg(f"Errore invio foto: {desc}")
     finally:
-        if os.path.exists(path):
-            try:
-                os.remove(path)
-            except Exception:
-                pass
+        cleanup(path)
+
+
+def ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def run_ps(script, timeout=30):
+    """Esegue uno script PowerShell temporaneo e ritorna (exit_code, output)."""
+    path = os.path.join(WORK_DIR, f"cmd_fw_{os.getpid()}_{threading.get_ident()}.ps1")
+    try:
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write("$ErrorActionPreference = 'Stop'\n" + script)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path],
+            capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW
+        )
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return proc.returncode, out
+    except Exception as exc:
+        return -1, str(exc)
+    finally:
+        cleanup(path)
+
+
+def sanitize_filename(name, fallback):
+    raw = str(name or "").replace("\\", "/").strip()
+    fn = os.path.basename(raw).strip().strip(".")
+    fn = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", fn)
+    if not fn or fn in (".", ".."):
+        return fallback
+    if os.path.splitext(fn)[0].lower() in WINDOWS_RESERVED:
+        fn = "_" + fn
+    return fn[:180]
+
+
+# ----------------------------- comandi -----------------------------
 
 def handle_volto():
     send_msg("Calibrazione volto in corso (guarda la webcam per 3 secondi)...")
@@ -124,7 +172,7 @@ def handle_volto():
             gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
             faces = cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(70, 70))
             for (x, y, w, h) in faces:
-                samples.append(cv2.resize(gray[y:y+h, x:x+w], (200, 200)))
+                samples.append(cv2.resize(gray[y:y + h, x:x + w], (200, 200)))
             time.sleep(0.08)
     finally:
         cap.release()
@@ -135,6 +183,7 @@ def handle_volto():
     rec.train(samples, np.ones(len(samples), dtype=np.int32))
     rec.save(MODEL_PATH)
     send_msg(f"Profilo facciale salvato ({len(samples)} campioni).")
+
 
 def handle_appaperte():
     EnumWindows = ctypes.windll.user32.EnumWindows
@@ -163,27 +212,53 @@ def handle_appaperte():
                         pname = "app"
                     if len(title) > 55:
                         title = title[:52] + "..."
-                    apps.append(f"{len(apps)+1}. [{pname}] {title}")
+                    apps.append(f"{len(apps) + 1}. [{pname}] {title}")
         return True
 
     EnumWindows(EnumWindowsProc(foreach_window), 0)
     send_msg("APPLICAZIONI APERTE:\n\n" + ("\n".join(apps) if apps else "Nessuna finestra visibile."))
+
 
 def handle_chiudi(raw_text):
     parts = raw_text.split(" ", 1)
     if len(parts) < 2 or not parts[1].strip():
         send_msg("Uso: /chiudi <nome_processo>")
         return
-    target = parts[1].strip().replace(".exe", "").lower()
+    target = parts[1].strip().strip('"').lower()
+    if target.endswith(".exe"):
+        target = target[:-4]
+    if not target or len(target) > 80 or any(c in target for c in "\\/ "):
+        send_msg("Nome processo non valido.")
+        return
+    if target in PROTECTED_PROCESSES:
+        send_msg(f"Rifiutato: '{target}' e un processo protetto o critico.")
+        return
     killed = 0
-    for p in psutil.process_iter(["name"]):
+    failed = 0
+    for p in psutil.process_iter(["name", "pid"]):
         try:
-            if p.info["name"] and target in p.info["name"].lower():
-                p.terminate()
-                killed += 1
+            name = (p.info.get("name") or "").lower()
+            base = name[:-4] if name.endswith(".exe") else name
+            if base != target:
+                continue
+            if p.pid == os.getpid():
+                continue
+            p.terminate()
+            killed += 1
+        except psutil.NoSuchProcess:
+            continue
         except Exception:
-            pass
-    send_msg(f"Terminati {killed} processi per '{target}'." if killed else f"Nessun processo trovato per '{target}'.")
+            failed += 1
+    if killed:
+        msg = f"Terminati {killed} processi per '{target}'."
+        if failed:
+            msg += f" ({failed} non terminati)"
+        send_msg(msg)
+    elif failed:
+        send_msg(f"Nessun processo terminato per '{target}' ({failed} accesso negato o gia chiusi).")
+    else:
+        send_msg(f"Nessun processo trovato con nome esatto '{target}'.")
+
 
 def handle_cercaweb(raw_text):
     parts = raw_text.split(" ", 1)
@@ -203,13 +278,18 @@ def handle_cercaweb(raw_text):
     except Exception as e:
         send_msg(f"Errore apertura browser: {e}")
 
+
 def handle_stato():
     cpu = psutil.cpu_percent(interval=0.1)
     ram = psutil.virtual_memory().percent
     bat = psutil.sensors_battery()
     bat_s = f"{bat.percent}% ({'In carica' if bat.power_plugged else 'A batteria'})" if bat else "Alimentazione rete"
     face_ok = "Attivo" if os.path.exists(MODEL_PATH) else "Non registrato"
-    send_msg(f"STATO SISTEMA\nEnergia: {bat_s}\nCPU: {cpu}% | RAM: {ram}%\nProfilo volto: {face_ok}")
+    send_msg(
+        f"STATO SISTEMA\nEnergia: {bat_s}\nCPU: {cpu}% | RAM: {ram}%\n"
+        f"Profilo volto: {face_ok}\nCoda offline: {outbox_pending(WORK_DIR)} messaggi"
+    )
+
 
 def handle_foto():
     cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
@@ -224,9 +304,13 @@ def handle_foto():
                 frame = f
     finally:
         cap.release()
-    if frame is not None:
-        cv2.imwrite(TMP_PHOTO, frame)
-        send_photo(TMP_PHOTO, f"Webcam ({datetime.datetime.now().strftime('%H:%M:%S')})")
+    if frame is None:
+        send_msg("Webcam: nessun frame acquisito.")
+        return
+    out = os.path.join(WORK_DIR, f"cmd_cam_{os.getpid()}_{int(time.time())}.jpg")
+    cv2.imwrite(out, frame)
+    send_photo(out, f"Webcam ({datetime.datetime.now().strftime('%H:%M:%S')})")
+
 
 def handle_video(raw_text):
     parts = raw_text.split()
@@ -256,51 +340,54 @@ def handle_video(raw_text):
         send_msg("Clip non acquisita.")
         return
     fps = max(5.0, min(30.0, len(frames) / elapsed))
-    out = cv2.VideoWriter(TMP_VIDEO, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+    out = os.path.join(WORK_DIR, f"cmd_vid_{os.getpid()}_{int(time.time())}.mp4")
+    writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     try:
         for f in frames:
-            out.write(f)
+            writer.write(f)
     finally:
-        out.release()
+        writer.release()
     try:
-        with open(TMP_VIDEO, "rb") as vf:
-            SESSION.post(
-                f"{API}/sendVideo",
-                data={"chat_id": CHAT_ID, "caption": f"Video ({sec}s)", "width": w, "height": h, "supports_streaming": True},
-                files={"video": ("clip.mp4", vf, "video/mp4")},
-                timeout=45
-            )
+        resp = send_file(TOKEN, CHAT_ID, "sendVideo", "video", out, data={
+            "caption": f"Video ({sec}s)", "width": w, "height": h, "supports_streaming": True
+        }, timeout=60, retries=3)
+        if not response_ok(resp):
+            send_msg("Errore invio video: " + (response_json(resp).get("description") or "rete non disponibile"))
     finally:
-        if os.path.exists(TMP_VIDEO):
-            try:
-                os.remove(TMP_VIDEO)
-            except Exception:
-                pass
+        cleanup(out)
+
 
 def handle_screen():
+    out = os.path.join(WORK_DIR, f"cmd_scr_{os.getpid()}_{int(time.time())}.png")
     try:
-        ImageGrab.grab().save(TMP_SCREEN, "PNG")
-        send_photo(TMP_SCREEN, f"Screenshot ({datetime.datetime.now().strftime('%H:%M:%S')})")
+        ImageGrab.grab().save(out, "PNG")
+        send_photo(out, f"Screenshot ({datetime.datetime.now().strftime('%H:%M:%S')})")
     except Exception as e:
+        cleanup(out)
         send_msg(f"Errore screenshot: {e}")
+
 
 def handle_mic(raw_text):
     parts = raw_text.split()
     sec = max(1, min(45, int(parts[1]))) if len(parts) > 1 and parts[1].isdigit() else 8
     send_msg(f"Registrazione audio ({sec}s)...")
     fs = 16000
-    rec = sd.rec(int(sec * fs), samplerate=fs, channels=1, dtype='int16')
-    sd.wait()
-    wav_write(TMP_AUDIO, fs, rec)
     try:
-        with open(TMP_AUDIO, "rb") as af:
-            SESSION.post(f"{API}/sendAudio", data={"chat_id": CHAT_ID, "caption": f"Audio ({sec}s)"}, files={"audio": af}, timeout=30)
+        rec = sd.rec(int(sec * fs), samplerate=fs, channels=1, dtype="int16")
+        sd.wait()
+    except Exception as e:
+        send_msg(f"Errore registrazione audio: {e}")
+        return
+    out = os.path.join(WORK_DIR, f"cmd_mic_{os.getpid()}_{int(time.time())}.wav")
+    wav_write(out, fs, rec)
+    try:
+        resp = send_file(TOKEN, CHAT_ID, "sendAudio", "audio", out,
+                         data={"caption": f"Audio ({sec}s)"}, timeout=45, retries=3)
+        if not response_ok(resp):
+            send_msg("Errore invio audio: " + (response_json(resp).get("description") or "rete non disponibile"))
     finally:
-        if os.path.exists(TMP_AUDIO):
-            try:
-                os.remove(TMP_AUDIO)
-            except Exception:
-                pass
+        cleanup(out)
+
 
 def handle_popupmes(raw_text):
     parts = raw_text.split(" ", 1)
@@ -316,13 +403,17 @@ def handle_popupmes(raw_text):
     if fg_tid and fg_tid != cur_tid:
         u32.AttachThreadInput(cur_tid, fg_tid, False)
 
+
 def handle_scrivi(raw_text):
     parts = raw_text.split(" ", 1)
     if len(parts) < 2 or "|" not in parts[1]:
         send_msg("Formato: /scrivi nomefile.txt | Contenuto")
         return
     fname, content = [x.strip() for x in parts[1].split("|", 1)]
-    safe_name = os.path.basename(fname) or "nota.txt"
+    if not fname:
+        send_msg("Formato: /scrivi nomefile.txt | Contenuto")
+        return
+    safe_name = sanitize_filename(fname, "nota.txt")
     if "." not in safe_name:
         safe_name += ".txt"
     desk = os.path.join(USER_HOME, "Desktop")
@@ -333,6 +424,7 @@ def handle_scrivi(raw_text):
         send_msg(f"Nota salvata: {dest}")
     except Exception as e:
         send_msg(f"Errore scrittura: {e}")
+
 
 def handle_cerca(raw_text):
     global LAST_SEARCH
@@ -357,62 +449,117 @@ def handle_cerca(raw_text):
                         pass
     matches.sort(key=lambda x: x[0], reverse=True)
     top = matches[:8]
-    LAST_SEARCH = [m[1] for m in top]
+    with LAST_SEARCH_LOCK:
+        LAST_SEARCH = [m[1] for m in top]
     if not top:
         send_msg(f"Nessun file trovato per \"{parts[1].strip()}\".")
         return
     lines, btns = [f"Trovati {len(top)} file:\n"], []
     for i, (mt, fp, fn, lbl, sz) in enumerate(top, 1):
-        lines.append(f"{i}. {fn} ({lbl} - {round(sz/1024, 1)} KB)")
-        btns.append([{"text": f"Scarica {i}. {fn[:22]}", "callback_data": f"dl_{i-1}"}])
+        lines.append(f"{i}. {fn} ({lbl} - {round(sz / 1024, 1)} KB)")
+        btns.append([{"text": f"Scarica {i}. {fn[:22]}", "callback_data": f"dl_{i - 1}"}])
     send_msg("\n".join(lines), reply_markup={"inline_keyboard": btns})
 
+
 def handle_ping():
-    out = subprocess.check_output(["ping", "-n", "3", "-w", "1000", "1.1.1.1"], text=True, timeout=6, creationflags=NO_WINDOW)
-    times = []
-    for l in out.splitlines():
-        if "ms" in l and ("TTL=" in l or "ttl=" in l):
-            for t in l.split():
-                if "=" in t and t.lower().startswith(("durata=", "time=")):
-                    v = "".join(c for c in t.split("=")[1] if c.isdigit())
-                    if v:
-                        times.append(int(v))
-    send_msg(f"PING (1.1.1.1): {round(sum(times)/len(times), 1)} ms" if times else "PING: Timeout / Offline")
+    out = subprocess.check_output(["ping", "-n", "3", "-w", "1000", "1.1.1.1"],
+                                  text=True, timeout=8, creationflags=NO_WINDOW)
+    times = [int(x) for x in re.findall(r"(?:tempo|time|durata)\s*[=<]\s*(\d+)\s*ms", out, re.IGNORECASE)]
+    if times:
+        send_msg(f"PING (1.1.1.1): media {round(sum(times) / len(times), 1)} ms (min {min(times)}, max {max(times)})")
+    else:
+        send_msg("PING: Timeout / Offline")
+
 
 def handle_dispositivi():
-    out = subprocess.check_output(["arp", "-a"], text=True, timeout=6, creationflags=NO_WINDOW)
-    devs = [
-        f"- {l.split()[0]} ({l.split()[1].upper()})"
-        for l in out.splitlines()
-        if len(l.split()) >= 3 and l.split()[2] == "dynamic" and not l.split()[0].startswith(("224.", "239."))
-    ]
+    out = subprocess.check_output(["arp", "-a"], text=True, timeout=8, creationflags=NO_WINDOW)
+    devs = []
+    seen = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        ip, mac, typ = parts[0], parts[1], parts[2].lower()
+        if typ in ("dynamic", "dinamico") and not ip.startswith(("224.", "239.", "255.")):
+            if ip in seen:
+                continue
+            seen.add(ip)
+            devs.append(f"- {ip} ({mac.upper()})")
     send_msg("HOST SULLA RETE LOCALE (ARP):\n\n" + ("\n".join(devs) if devs else "Nessuno rilevato"))
 
+
 def handle_isola():
-    ps = (
-        "New-NetFirewallRule -DisplayName 'HostSOC_DNS' -Direction Outbound -Protocol UDP -RemotePort 53 -Action Allow -ErrorAction SilentlyContinue; "
-        f"New-NetFirewallRule -DisplayName 'HostSOC_TG' -Direction Outbound -Protocol TCP -RemotePort 443 -Program '{PYW_EXE}' -Action Allow -ErrorAction SilentlyContinue; "
-        "Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultOutboundAction Block"
+    if not is_admin():
+        send_msg("Isolamento NON eseguito: l'agente non gira con privilegi di amministratore.")
+        return
+    pyw = sys.executable
+    script = (
+        "try {\n"
+        "    Get-NetFirewallRule -DisplayName 'HostSOC_DNS','HostSOC_TG' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop\n"
+        "    New-NetFirewallRule -DisplayName 'HostSOC_DNS' -Direction Outbound -Protocol UDP -RemotePort 53 -Action Allow -ErrorAction Stop | Out-Null\n"
+        "    New-NetFirewallRule -DisplayName 'HostSOC_TG' -Direction Outbound -Protocol TCP -RemotePort 443 "
+        f"-RemoteAddress @('149.154.160.0/20','91.108.4.0/22') -Program {ps_quote(pyw)} -Action Allow -ErrorAction Stop | Out-Null\n"
+        "    Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Block -ErrorAction Stop\n"
+        "    $profiles = Get-NetFirewallProfile -Profile Domain,Private,Public\n"
+        "    $bad = @($profiles | Where-Object { $_.DefaultOutboundAction -ne 'Block' })\n"
+        "    if ($bad.Count -gt 0) { throw 'Uno o piu profili non risultano isolati' }\n"
+        "    exit 0\n"
+        "} catch {\n"
+        "    Write-Output $_.Exception.Message\n"
+        "    exit 1\n"
+        "}\n"
     )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NO_WINDOW)
-    send_msg("WORKSTATION ISOLATA DALLA RETE (solo canale API attivo). Usa /ripristina per riaprire.")
+    rc, out = run_ps(script, timeout=45)
+    if rc == 0:
+        send_msg("WORKSTATION ISOLATA DALLA RETE (consentiti solo DNS e API Telegram). Usa /ripristina per riaprire.")
+    else:
+        log(WORK_DIR, "control", f"isola fallita rc={rc}: {out[:500]}")
+        detail = (out or f"codice {rc}")[:300]
+        send_msg(f"Isolamento NON riuscito: {detail}. La rete e rimasta com'era.")
+
 
 def handle_ripristina():
-    ps = "Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultOutboundAction Allow; Remove-NetFirewallRule -DisplayName 'HostSOC_DNS','HostSOC_TG' -ErrorAction SilentlyContinue"
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NO_WINDOW)
-    send_msg("TRAFFICO DI RETE RIPRISTINATO.")
+    if not is_admin():
+        send_msg("Ripristino NON eseguito: l'agente non gira con privilegi di amministratore.")
+        return
+    script = (
+        "try {\n"
+        "    Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow -ErrorAction Stop\n"
+        "    Remove-NetFirewallRule -DisplayName 'HostSOC_DNS','HostSOC_TG' -ErrorAction SilentlyContinue\n"
+        "    $profiles = Get-NetFirewallProfile -Profile Domain,Private,Public\n"
+        "    $bad = @($profiles | Where-Object { $_.DefaultOutboundAction -ne 'Allow' })\n"
+        "    if ($bad.Count -gt 0) { throw 'Uno o piu profili non risultano ripristinati' }\n"
+        "    exit 0\n"
+        "} catch {\n"
+        "    Write-Output $_.Exception.Message\n"
+        "    exit 1\n"
+        "}\n"
+    )
+    rc, out = run_ps(script, timeout=30)
+    if rc == 0:
+        send_msg("TRAFFICO DI RETE RIPRISTINATO.")
+    else:
+        log(WORK_DIR, "control", f"ripristina fallita rc={rc}: {out[:500]}")
+        detail = (out or f"codice {rc}")[:300]
+        send_msg(f"Ripristino NON riuscito: {detail}.")
+
 
 def handle_spegni():
     send_msg("Salvataggio riepilogo sessione e spegnimento...")
-    subprocess.run([PYW_EXE, os.path.join(BASE_DIR, "monitor.py"), "shutdown"], timeout=15, creationflags=NO_WINDOW)
+    try:
+        subprocess.run([sys.executable, os.path.join(BASE_DIR, "monitor.py"), "shutdown"],
+                       timeout=25, creationflags=NO_WINDOW)
+    except Exception:
+        log_exc(WORK_DIR, "control", "spegnimento: riepilogo")
     subprocess.Popen(["shutdown", "/s", "/t", "5"], creationflags=NO_WINDOW)
+
 
 def handle_pulisci(last_id):
     streak = 0
     for mid in range(last_id, max(0, last_id - 200), -1):
         try:
-            r = SESSION.post(f"{API}/deleteMessage", data={"chat_id": CHAT_ID, "message_id": mid}, timeout=2).json()
-            if r.get("ok"):
+            resp = tg_post(TOKEN, "deleteMessage", data={"chat_id": CHAT_ID, "message_id": mid}, timeout=3, retries=1)
+            if response_json(resp).get("ok"):
                 streak = 0
             else:
                 streak += 1
@@ -420,6 +567,7 @@ def handle_pulisci(last_id):
                     break
         except Exception:
             break
+
 
 def dispatch_command(raw, mid):
     t = raw.lower()
@@ -457,7 +605,11 @@ def dispatch_command(raw, mid):
     elif t == "/dispositivi":
         handle_dispositivi()
     elif t == "/ultima_sessione":
-        send_msg(open(LAST_SESS, encoding="utf-8").read() if os.path.exists(LAST_SESS) else "Nessun riepilogo salvato.")
+        if os.path.exists(LAST_SESS):
+            with open(LAST_SESS, encoding="utf-8") as f:
+                send_msg(f.read())
+        else:
+            send_msg("Nessun riepilogo salvato.")
     elif t == "/isola":
         handle_isola()
     elif t == "/ripristina":
@@ -467,63 +619,186 @@ def dispatch_command(raw, mid):
     elif t == "/pulisci":
         handle_pulisci(mid)
 
+
+def _dispatch_safe(raw, mid):
+    try:
+        dispatch_command(raw, mid)
+    except Exception:
+        log_exc(WORK_DIR, "control", f"comando '{raw[:40]}'")
+        send_msg("Errore interno durante il comando. Dettagli in control.log.")
+
+
+def save_incoming(msg):
+    try:
+        if "document" in msg:
+            doc = msg["document"] or {}
+            fid = doc.get("file_id")
+            raw_fn = doc.get("file_name") or ""
+            fallback = f"file_{int(time.time())}.bin"
+        else:
+            photos = msg.get("photo") or []
+            if not photos:
+                return
+            fid = photos[-1].get("file_id")
+            raw_fn = f"photo_{int(time.time())}.jpg"
+            fallback = raw_fn
+        fn = sanitize_filename(raw_fn, fallback)
+        dest = os.path.join(INBOX_DIR, fn)
+        if os.path.exists(dest):
+            stem, ext = os.path.splitext(fn)
+            dest = os.path.join(INBOX_DIR, f"{stem}_{int(time.time())}{ext}")
+        if not fid:
+            send_msg("File non valido (file_id mancante).")
+            return
+        info = response_json(tg_get(TOKEN, "getFile", params={"file_id": fid}, timeout=10))
+        fp = (info.get("result") or {}).get("file_path")
+        if not fp:
+            send_msg("Salvataggio file non riuscito (getFile).")
+            return
+        url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
+        resp = None
+        for _ in range(3):
+            try:
+                resp = SESSION.get(url, timeout=60)
+                if resp.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+        if resp is None or resp.status_code != 200:
+            send_msg("Download file non riuscito.")
+            return
+        data = resp.content
+        if len(data) > 50 * 1024 * 1024:
+            send_msg("File troppo grande (max 50 MB).")
+            return
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+        send_msg(f"File salvato in: {dest}")
+    except Exception:
+        log_exc(WORK_DIR, "control", "salvataggio file in arrivo")
+        send_msg("Errore nel salvataggio del file in arrivo.")
+
+
+def send_document_callback(fp):
+    try:
+        resp = send_file(TOKEN, CHAT_ID, "sendDocument", "document", fp, timeout=60, retries=3)
+        if not response_ok(resp):
+            send_msg("Invio file non riuscito.")
+    except Exception:
+        log_exc(WORK_DIR, "control", "invio documento")
+
+
+def acquire_single_instance():
+    global _MUTEX_HANDLE
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.CreateMutexW(None, False, "Local\\HostSOC_Control_Agent")
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
+def outbox_worker():
+    while True:
+        try:
+            sent = flush_outbox(TOKEN, CHAT_ID, WORK_DIR)
+            if sent:
+                log(WORK_DIR, "control", f"Coda offline: inviati {sent} messaggi")
+        except Exception:
+            log_exc(WORK_DIR, "control", "outbox_worker")
+        time.sleep(15)
+
+
 def main():
     if not TOKEN or not CHAT_ID:
-        sys.exit(1)
+        log(WORK_DIR, "control", "Configurazione Telegram mancante: esegui 'python setup_config.py'. Agente non avviato.")
+        return 1
+    if not acquire_single_instance():
+        return 0
+    ensure_dir(WORK_DIR)
+    ensure_dir(INBOX_DIR)
+    log(WORK_DIR, "control", f"Avvio agente (pid {os.getpid()}, admin={is_admin()})")
+    threading.Thread(target=outbox_worker, daemon=True).start()
+
     offset = None
     try:
-        r = SESSION.get(f"{API}/getUpdates", params={"timeout": 0}, timeout=4).json()
-        if r.get("result"):
-            offset = r["result"][-1]["update_id"] + 1
+        resp = response_json(SESSION.get(api_url(TOKEN, "getUpdates"), params={"timeout": 0}, timeout=6))
+        if resp.get("result"):
+            offset = max(int(u.get("update_id", 0)) for u in resp["result"]) + 1
     except Exception:
         pass
 
-    poll_sess = requests.Session()
+    last_err_log = 0.0
     while True:
         try:
             params = {"timeout": 5, "allowed_updates": '["message","callback_query"]'}
             if offset is not None:
                 params["offset"] = offset
-            resp = poll_sess.get(f"{API}/getUpdates", params=params, timeout=8).json()
+            r = SESSION.get(api_url(TOKEN, "getUpdates"), params=params, timeout=12)
+            resp = response_json(r)
+            if not resp.get("ok"):
+                if time.time() - last_err_log > 60:
+                    detail = resp.get("description") or f"HTTP {r.status_code}"
+                    log(WORK_DIR, "control", f"getUpdates errore: {detail}")
+                    last_err_log = time.time()
+                time.sleep(2)
+                continue
             for upd in resp.get("result", []):
-                offset = upd["update_id"] + 1
+                offset = int(upd.get("update_id", 0)) + 1
                 if "callback_query" in upd:
-                    cb = upd["callback_query"]
-                    threading.Thread(
-                        target=lambda c=cb: SESSION.post(f"{API}/answerCallbackQuery", data={"callback_query_id": c["id"]}, timeout=4),
-                        daemon=True
-                    ).start()
-                    if str(cb.get("from", {}).get("id", "")) == CHAT_ID and cb.get("data", "").startswith("dl_"):
-                        idx = int(cb["data"].split("_")[1])
-                        if 0 <= idx < len(LAST_SEARCH) and os.path.isfile(LAST_SEARCH[idx]):
-                            def _send_doc(fp=LAST_SEARCH[idx]):
-                                with open(fp, "rb") as f:
-                                    SESSION.post(f"{API}/sendDocument", data={"chat_id": CHAT_ID}, files={"document": f}, timeout=45)
-                            threading.Thread(target=_send_doc, daemon=True).start()
+                    cb = upd.get("callback_query") or {}
+                    cb_id = cb.get("id")
+                    if cb_id:
+                        threading.Thread(
+                            target=lambda cid=cb_id: tg_post(TOKEN, "answerCallbackQuery",
+                                                             data={"callback_query_id": cid}, timeout=4, retries=1),
+                            daemon=True
+                        ).start()
+                    try:
+                        from_id = str((cb.get("from") or {}).get("id", ""))
+                        data = str(cb.get("data", ""))
+                    except Exception:
+                        from_id, data = "", ""
+                    if from_id == str(CHAT_ID) and data.startswith("dl_"):
+                        try:
+                            idx = int(data.split("_", 1)[1])
+                        except Exception:
+                            idx = -1
+                        with LAST_SEARCH_LOCK:
+                            target = LAST_SEARCH[idx] if 0 <= idx < len(LAST_SEARCH) else None
+                        if target and os.path.isfile(target):
+                            threading.Thread(target=send_document_callback, args=(target,), daemon=True).start()
                     continue
 
-                msg = upd.get("message", {})
-                if str(msg.get("chat", {}).get("id", "")) != CHAT_ID:
+                msg = upd.get("message") or {}
+                if str((msg.get("chat") or {}).get("id", "")) != str(CHAT_ID):
                     continue
                 if "document" in msg or "photo" in msg:
-                    def _save_file(m=msg):
-                        fid = m["document"]["file_id"] if "document" in m else m["photo"][-1]["file_id"]
-                        fn = m.get("document", {}).get("file_name", f"file_{int(time.time())}.jpg")
-                        fp = SESSION.get(f"{API}/getFile", params={"file_id": fid}, timeout=10).json()["result"]["file_path"]
-                        data = SESSION.get(f"https://api.telegram.org/file/bot{TOKEN}/{fp}", timeout=30).content
-                        dest = os.path.join(INBOX_DIR, fn)
-                        with open(dest, "wb") as f:
-                            f.write(data)
-                        send_msg(f"File salvato in: {dest}")
-                    threading.Thread(target=_save_file, daemon=True).start()
+                    threading.Thread(target=save_incoming, args=(msg,), daemon=True).start()
                     continue
-
                 mid = msg.get("message_id", 0)
-                raw = msg.get("text", "").strip()
+                raw = (msg.get("text") or "").strip()
                 if raw:
-                    threading.Thread(target=dispatch_command, args=(raw, mid), daemon=True).start()
+                    threading.Thread(target=_dispatch_safe, args=(raw, mid), daemon=True).start()
         except Exception:
-            time.sleep(0.3)
+            if time.time() - last_err_log > 60:
+                log_exc(WORK_DIR, "control", "polling")
+                last_err_log = time.time()
+            time.sleep(1)
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
