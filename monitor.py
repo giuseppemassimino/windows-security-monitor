@@ -10,7 +10,7 @@ import numpy as np
 import psutil
 from PIL import ImageGrab
 
-from soc_common import (ensure_dir, flush_outbox, load_config, log, log_exc,
+from soc_common import (auto_webcam_enabled, ensure_dir, flush_outbox, load_config, log, log_exc,
                         response_ok, send_file, send_text)
 
 TOKEN, CHAT_ID, WORK_DIR = load_config()
@@ -180,11 +180,13 @@ def check_face(frame):
     return check_faces([frame] if frame is not None else [])
 
 
-def send_intruder_pack(title, frame=None):
-    if frame is None:
+def send_intruder_pack(title, frame=None, use_camera=True):
+    if use_camera and frame is None:
         frame = grab_frame_warm()
 
     def _cam():
+        if not use_camera:
+            return
         if frame is not None:
             try:
                 cv2.imwrite(TMP_CAM, frame)
@@ -276,6 +278,9 @@ def run(mode):
     now_s = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
 
     if mode == "login":
+        if not auto_webcam_enabled():
+            log(WORK_DIR, "monitor", "login: verifica volto automatica disattivata (auto_webcam=false)")
+            return
         frames = grab_login_frames()
         ok, reason = check_faces(frames)
         if ok:
@@ -307,7 +312,7 @@ def run(mode):
         wait_net()
         ctx = context_summary()
         send_msg(f"TENTATIVO DI ACCESSO FALLITO (EventID 4625)\nOra: {now_s}\n{ctx}")
-        send_intruder_pack(f"Tentativo errato ({now_s})")
+        send_intruder_pack(f"Tentativo errato ({now_s})", use_camera=auto_webcam_enabled())
         return
 
     if mode == "boot":

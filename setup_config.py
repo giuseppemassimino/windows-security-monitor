@@ -102,6 +102,8 @@ def main():
         return 1
 
     config = {"bot_token": token, "chat_id": chat_id, "base_dir": base_dir}
+    if "auto_webcam" in existing:
+        config["auto_webcam"] = existing["auto_webcam"]
     tmp = CONFIG_PATH + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:

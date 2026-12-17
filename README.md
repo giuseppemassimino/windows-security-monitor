@@ -53,9 +53,12 @@ Lo script verifica il token con `getMe`, rileva il `chat_id` dopo `/start` al bo
 {
   "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
   "chat_id": "YOUR_TELEGRAM_CHAT_ID",
-  "base_dir": "C:\\HostSOC"
+  "base_dir": "C:\\HostSOC",
+  "auto_webcam": true
 }
 ```
+
+`auto_webcam` (predefinito `true`): se impostato a `false`, i controlli automatici di sblocco e tentativo di accesso fallito **non aprono la webcam** (quindi il led non si accende); i comandi manuali `/foto`, `/video` e `/volto` continuano a usarla quando li invii tu. Al posto dello scatto webcam, l'avviso di tentativo fallito invia solo lo screenshot. Modificabile anche con la variabile d'ambiente `HOSTSOC_AUTO_WEBCAM=0`.
 
 3. Avvia `setup_tasks.ps1` da PowerShell come Amministratore per abilitare i criteri di audit necessari, il log USB operativo e registrare le 7 attività pianificate:
 
@@ -124,6 +127,7 @@ Note sui comandi:
 - **Webcam non rilevata:** `monitor.py` prova gli indici 0 e 1 con backend DirectShow e poi default.
 - **Riconoscimento volto:** LBPH con Haar cascade è locale e leggero ma non include liveness anti-spoofing (una foto del proprietario può ingannarlo). Allo sblocco Windows richiede comunque PIN/biometria; la verifica facciale è un livello aggiuntivo. Per una sicurezza più forte usare Windows Hello o aggiungere una challenge di liveness. `/volto` raccoglie più campioni (scartando i primi frame della webcam), verifica e salva il modello in modo atomico; allo sblocco vengono analizzati più frame per evitare falsi allarmi dovuti alla camera ancora fredda. Esito e motivazione di ogni tentativo sono in `monitor.log`.
 - **`/spegni`:** il riepilogo viene inviato con un timeout breve e lo spegnimento parte dopo circa 3 secondi; se la rete non risponde il riepilogo resta in `outbox/` e viene recapitato al successivo avvio.
+- **Led webcam:** sulla webcam integrata il led è comandato dall'hardware e si accende ogni volta che la webcam viene aperta; non è disattivabile via software. Con `"auto_webcam": false` la webcam non viene aperta dai controlli automatici, quindi il led resta spento finché non usi un comando manuale che richiede la webcam.
 
 ## Disclaimer
 

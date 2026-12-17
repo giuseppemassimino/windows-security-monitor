@@ -26,8 +26,7 @@ def _clean_value(value):
     return v
 
 
-def load_config():
-    """Restituisce (token, chat_id, work_dir). Token/chat vuoti se non configurati."""
+def _load_config_dict():
     cfg = {}
     if os.path.exists(CONFIG_PATH):
         try:
@@ -35,6 +34,28 @@ def load_config():
                 cfg = json.load(f) or {}
         except Exception:
             cfg = {}
+    return cfg
+
+
+def _as_bool(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+def auto_webcam_enabled():
+    """True se i controlli automatici (sblocco, accesso fallito) possono aprire la webcam."""
+    env = _clean_value(os.environ.get("HOSTSOC_AUTO_WEBCAM"))
+    if env:
+        return _as_bool(env, True)
+    return _as_bool(_load_config_dict().get("auto_webcam"), True)
+
+
+def load_config():
+    """Restituisce (token, chat_id, work_dir). Token/chat vuoti se non configurati."""
+    cfg = _load_config_dict()
     token = _clean_value(os.environ.get("TG_BOT_TOKEN") or cfg.get("bot_token"))
     chat_id = _clean_value(os.environ.get("TG_CHAT_ID") or cfg.get("chat_id"))
     work_dir = str(cfg.get("base_dir") or DEFAULT_BASE_DIR).strip() or DEFAULT_BASE_DIR
